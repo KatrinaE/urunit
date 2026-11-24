@@ -46,6 +46,13 @@ root is an overlay on the read-only disk it names (`block:<serial>:<fstype>`),
 with the upper `/urunc-rootfs-upper` names. Disks are found by their
 virtio-blk serial, and every failure ends the boot.
 
+`/urunc-rlimits` sets resource limits on PID 1 before anything else starts, so
+the supervisor, the exec agent and the application all inherit them. Each line
+is `<name> <soft> <hard>`: an OCI rlimit type such as `RLIMIT_NOFILE`, then two
+decimal numbers or `unlimited`. Blank lines and lines starting with `#` are
+skipped. A line that does not parse, or a limit the kernel refuses, is logged
+and the boot goes on.
+
 A container boot initrd needs only `/urunit`, with `/init` and `/vz-init` as
 symlinks to it. On FreeBSD `urunit` is always the supervisor.
 

@@ -592,6 +592,113 @@ int init_parse_upper(const char *line, enum init_upper_kind *kind,
 	return -1;
 }
 
+// The resources /urunc-rlimits can name, spelled as in an OCI process's
+// rlimits.
+static const struct {
+	const char *name;
+	int resource;
+} init_rlimit_names[] = {
+	{ "RLIMIT_AS", RLIMIT_AS },
+	{ "RLIMIT_CORE", RLIMIT_CORE },
+	{ "RLIMIT_CPU", RLIMIT_CPU },
+	{ "RLIMIT_DATA", RLIMIT_DATA },
+	{ "RLIMIT_FSIZE", RLIMIT_FSIZE },
+	{ "RLIMIT_LOCKS", RLIMIT_LOCKS },
+	{ "RLIMIT_MEMLOCK", RLIMIT_MEMLOCK },
+	{ "RLIMIT_MSGQUEUE", RLIMIT_MSGQUEUE },
+	{ "RLIMIT_NICE", RLIMIT_NICE },
+	{ "RLIMIT_NOFILE", RLIMIT_NOFILE },
+	{ "RLIMIT_NPROC", RLIMIT_NPROC },
+	{ "RLIMIT_RSS", RLIMIT_RSS },
+	{ "RLIMIT_RTPRIO", RLIMIT_RTPRIO },
+	{ "RLIMIT_RTTIME", RLIMIT_RTTIME },
+	{ "RLIMIT_SIGPENDING", RLIMIT_SIGPENDING },
+	{ "RLIMIT_STACK", RLIMIT_STACK },
+};
+
+// Returns the next field of the n bytes at *p, separated by spaces or tabs,
+// and its length in *len, and moves *p past it. Returns NULL at the end.
+static const char *init_rlimit_field(const char **p, const char *end,
+				     size_t *len)
+{
+	const char *s = *p;
+	const char *f;
+
+	while (s < end && (*s == ' ' || *s == '\t'))
+		s++;
+	if (s == end)
+		return NULL;
+	f = s;
+	while (s < end && *s != ' ' && *s != '\t')
+		s++;
+	*len = (size_t)(s - f);
+	*p = s;
+	return f;
+}
+
+// Parses a limit: "unlimited", or a decimal number below RLIM_INFINITY.
+static int init_rlimit_value(const char *s, size_t n, rlim_t *out)
+{
+	rlim_t v = 0;
+	size_t i;
+
+	if (n == 9 && strncmp(s, "unlimited", 9) == 0) {
+		*out = RLIM_INFINITY;
+		return 0;
+	}
+	if (n == 0)
+		return -1;
+	for (i = 0; i < n; i++) {
+		rlim_t d;
+
+		if (s[i] < '0' || s[i] > '9')
+			return -1;
+		d = (rlim_t)(s[i] - '0');
+		// RLIM_INFINITY itself is spelled "unlimited".
+		if (v > (RLIM_INFINITY - 1 - d) / 10)
+			return -1;
+		v = v * 10 + d;
+	}
+	*out = v;
+	return 0;
+}
+
+int init_parse_rlimit(const char *line, int *resource, rlim_t *soft,
+		      rlim_t *hard)
+{
+	const char *p = line;
+	const char *end = line + init_trimmed_len(line);
+	const char *f;
+	size_t len;
+	size_t i;
+	int res = -1;
+	rlim_t s;
+	rlim_t h;
+
+	f = init_rlimit_field(&p, end, &len);
+	if (f == NULL)
+		return -1;
+	for (i = 0; i < sizeof(init_rlimit_names) / sizeof(init_rlimit_names[0]);
+	     i++)
+		if (strlen(init_rlimit_names[i].name) == len &&
+		    strncmp(init_rlimit_names[i].name, f, len) == 0)
+			res = init_rlimit_names[i].resource;
+	if (res < 0)
+		return -1;
+	f = init_rlimit_field(&p, end, &len);
+	if (f == NULL || init_rlimit_value(f, len, &s) != 0)
+		return -1;
+	f = init_rlimit_field(&p, end, &len);
+	if (f == NULL || init_rlimit_value(f, len, &h) != 0)
+		return -1;
+	if (init_rlimit_field(&p, end, &len) != NULL || s > h)
+		return -1;
+	*resource = res;
+	*soft = s;
+	*hard = h;
+	return 0;
+}
+
 // hull knows the serial of every disk it attaches, so nothing here depends
 // on the order the guest probed them in. The kernel cuts the serial at 20
 // bytes and drops the NUL padding; virtio probing is done before init runs,
@@ -655,6 +762,47 @@ static void init_set_clock(const struct init_ctx *c)
 	// A clock that cannot be set does not stop the boot in either mode.
 	if (c->ops->set_clock(epoch) != 0)
 		init_log(c, "could not set the clock: %s", strerror(errno));
+}
+
+// Applies /urunc-rlimits to PID 1, before anything is started, so the
+// supervisor, the exec agent and the application all inherit the limits. A
+// limit that cannot be read or set is logged and the boot goes on in both
+// modes, as with the clock: the application runs with the kernel's default.
+static void init_set_rlimits(const struct init_ctx *c)
+{
+	size_t len;
+	char *buf = init_slurp(c, "/urunc-rlimits", &len);
+	char **lines;
+	size_t i;
+
+	if (buf == NULL)
+		return;
+	lines = init_read_lines(buf, len);
+	free(buf);
+	if (lines == NULL) {
+		init_log(c, "out of memory");
+		return;
+	}
+	for (i = 0; lines[i] != NULL; i++) {
+		const char *l = lines[i];
+		int res;
+		rlim_t soft;
+		rlim_t hard;
+
+		while (*l == ' ' || *l == '\t')
+			l++;
+		if (*l == '\0' || *l == '#')
+			continue;
+		if (init_parse_rlimit(l, &res, &soft, &hard) != 0) {
+			init_log(c, "ignoring a malformed line of "
+				    "/urunc-rlimits: %s", l);
+			continue;
+		}
+		if (c->ops->set_rlimit(res, soft, hard) != 0)
+			init_log(c, "could not set %s: %s", l,
+				 strerror(errno));
+	}
+	init_free_lines(lines);
 }
 
 static int init_rosetta(const struct init_ctx *c)
@@ -1233,6 +1381,7 @@ int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
 
 	// The clock comes first, before anything checks a certificate.
 	init_set_clock(&c);
+	init_set_rlimits(&c);
 	if (init_rosetta(&c))
 		return 1;
 

@@ -168,6 +168,15 @@ static int sysops_set_clock(time_t epoch)
 	return clock_settime(CLOCK_REALTIME, &ts);
 }
 
+static int sysops_set_rlimit(int resource, rlim_t soft, rlim_t hard)
+{
+	struct rlimit rl;
+
+	rl.rlim_cur = soft;
+	rl.rlim_max = hard;
+	return setrlimit(resource, &rl);
+}
+
 static int sysops_setenv(const char *key, const char *val)
 {
 	return setenv(key, val, 1);
@@ -355,6 +364,7 @@ const struct sysops sysops_real = {
 	.write_file = sysops_write_file,
 	.symlink = sysops_symlink,
 	.set_clock = sysops_set_clock,
+	.set_rlimit = sysops_set_rlimit,
 	.setenv = sysops_setenv,
 	.access_x = sysops_access_x,
 	.exists = sysops_exists,

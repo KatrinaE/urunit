@@ -202,6 +202,27 @@ static int fake_set_clock(time_t epoch)
 	return fake_record("set_clock %lld", (long long)epoch);
 }
 
+static const char *fake_rlim(rlim_t v, char *buf, size_t cap)
+{
+	if (v == RLIM_INFINITY)
+		return "unlimited";
+	snprintf(buf, cap, "%llu", (unsigned long long)v);
+	return buf;
+}
+
+static int fake_set_rlimit(int resource, rlim_t soft, rlim_t hard)
+{
+	char s[32];
+	char h[32];
+
+	return fake_record("set_rlimit %s %s %s",
+			   resource == RLIMIT_NOFILE ? "NOFILE" :
+			   resource == RLIMIT_CORE   ? "CORE" :
+						       "other",
+			   fake_rlim(soft, s, sizeof(s)),
+			   fake_rlim(hard, h, sizeof(h)));
+}
+
 static int fake_setenv(const char *key, const char *val)
 {
 	return fake_record("setenv %s %s", key, val);
@@ -277,6 +298,7 @@ static const struct sysops fake_ops = {
 	.write_file = fake_write_file,
 	.symlink = fake_symlink,
 	.set_clock = fake_set_clock,
+	.set_rlimit = fake_set_rlimit,
 	.setenv = fake_setenv,
 	.access_x = fake_access_x,
 	.exists = fake_exists,
@@ -1340,6 +1362,120 @@ static void test_init_parsers(void)
 	init_free_mounts(m);
 }
 
+// /urunc-rlimits is applied right after the clock, before the root is
+// mounted, so the supervisor, the agent and the application inherit it. A
+// line that does not parse and a limit the kernel refuses are logged, and
+// the boot goes on.
+static void test_init_rlimits(void)
+{
+	char *argv[] = { "/vz-init", NULL };
+	char **out = NULL;
+	int out_argc = 0;
+	const char *set;
+	const char *root;
+	int rc;
+
+	fake_reset();
+	fake_add("/urunc-rootfs-direct", "", 0);
+	fake_add("/urunc-epoch", "1760000000\n", 0);
+	fake_add("/urunc-rlimits", "RLIMIT_NOFILE 65536 65536\n"
+				   "\n"
+				   "# a comment\n"
+				   "  RLIMIT_CORE\tunlimited unlimited\n"
+				   "RLIMIT_BOGUS 1 2\n"
+				   "RLIMIT_NOFILE 1 2 3\n"
+				   "RLIMIT_NOFILE 4000000 4000000\n", 0);
+	fake_add("/urunc-cmd", "/bin/true\n", 0);
+	fake_fail[0] = "set_rlimit NOFILE 4000000";
+	rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 1, argv, NULL,
+		      &out_argc, &out);
+	CHECK_EQ_INT(rc, 0);
+	set = strstr(fake_calls, "set_clock 1760000000\n"
+				 "set_rlimit NOFILE 65536 65536\n"
+				 "set_rlimit CORE unlimited unlimited\n"
+				 "set_rlimit NOFILE 4000000 4000000\n");
+	root = strstr(fake_calls, "mount rootfs /newroot virtiofs");
+	CHECK(set != NULL);
+	CHECK(root != NULL && set != NULL && set < root);
+	CHECK(strstr(fake_console, "ignoring a malformed line of "
+				   "/urunc-rlimits: RLIMIT_BOGUS 1 2") != NULL);
+	CHECK(strstr(fake_console, "ignoring a malformed line of "
+				   "/urunc-rlimits: RLIMIT_NOFILE 1 2 3") != NULL);
+	CHECK(strstr(fake_console, "could not set RLIMIT_NOFILE 4000000 "
+				   "4000000") != NULL);
+	CHECK(strstr(fake_calls, "switch_root /newroot") != NULL);
+	if (rc == 0)
+		CHECK_ARGV(out, out_argc, "urunit", "/bin/true");
+	free_argv(out);
+	fake_fail[0] = NULL;
+
+	// Without the file nothing is set.
+	fake_reset();
+	fake_add("/urunc-rootfs-direct", "", 0);
+	fake_add("/urunc-cmd", "/bin/true\n", 0);
+	out = NULL;
+	rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 1, argv, NULL,
+		      &out_argc, &out);
+	CHECK_EQ_INT(rc, 0);
+	CHECK(strstr(fake_calls, "set_rlimit") == NULL);
+	free_argv(out);
+}
+
+static void test_init_parse_rlimit(void)
+{
+	int res;
+	rlim_t soft;
+	rlim_t hard;
+
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE 1024 65536", &res,
+				       &soft, &hard), 0);
+	CHECK_EQ_INT(res, RLIMIT_NOFILE);
+	CHECK(soft == 1024 && hard == 65536);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_CORE\t0 unlimited \r\n", &res,
+				       &soft, &hard), 0);
+	CHECK_EQ_INT(res, RLIMIT_CORE);
+	CHECK(soft == 0 && hard == RLIM_INFINITY);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_STACK unlimited unlimited",
+				       &res, &soft, &hard), 0);
+	CHECK(soft == RLIM_INFINITY && hard == RLIM_INFINITY);
+	// The largest finite value, one below RLIM_INFINITY.
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_AS 18446744073709551614 "
+				       "18446744073709551614",
+				       &res, &soft, &hard), 0);
+	CHECK(hard == RLIM_INFINITY - 1);
+
+	res = -7;
+	CHECK_EQ_INT(init_parse_rlimit("", &res, &soft, &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE", &res, &soft, &hard),
+		     -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE 1", &res, &soft, &hard),
+		     -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE 1 2 3", &res, &soft,
+				       &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("NOFILE 1 2", &res, &soft, &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("rlimit_nofile 1 2", &res, &soft,
+				       &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILEX 1 2", &res, &soft,
+				       &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE -1 2", &res, &soft,
+				       &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE 1k 2", &res, &soft,
+				       &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE 0x10 32", &res, &soft,
+				       &hard), -1);
+	// RLIM_INFINITY is spelled "unlimited", and nothing above it fits.
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_AS 1 18446744073709551615",
+				       &res, &soft, &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_AS 1 99999999999999999999",
+				       &res, &soft, &hard), -1);
+	// The soft limit cannot be above the hard one.
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE 65536 1024", &res,
+				       &soft, &hard), -1);
+	CHECK_EQ_INT(init_parse_rlimit("RLIMIT_NOFILE unlimited 1024", &res,
+				       &soft, &hard), -1);
+	CHECK_EQ_INT(res, -7);
+}
+
 int run_init_tests(void)
 {
 	int start = harness_failures;
@@ -1365,6 +1501,8 @@ int run_init_tests(void)
 	test_init_exports_env();
 	test_init_env_switches();
 	test_init_parsers();
+	test_init_rlimits();
+	test_init_parse_rlimit();
 	fake_reset();
 
 	return harness_failures - start;

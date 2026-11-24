@@ -20,6 +20,7 @@
 #define URUNIT_SYSOPS_H
 
 #include <stddef.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <time.h>
 
@@ -35,6 +36,8 @@ struct sysops {
 	int (*write_file)(const char *path, const void *buf, size_t len);
 	int (*symlink)(const char *target, const char *path);
 	int (*set_clock)(time_t epoch);
+	// Sets the soft and the hard limit of resource, like setrlimit(2).
+	int (*set_rlimit)(int resource, rlim_t soft, rlim_t hard);
 	int (*setenv)(const char *key, const char *val);
 	// Returns 0 when path exists and is executable.
 	int (*access_x)(const char *path);
@@ -137,6 +140,15 @@ int init_parse_lower(const char *line, char **serial, char **fstype);
 // for any other word.
 int init_parse_upper(const char *line, enum init_upper_kind *kind,
 		     char **serial);
+
+// Parses one line of /urunc-rlimits: "<name> <soft> <hard>", where name is
+// an OCI rlimit type such as RLIMIT_NOFILE and each value is a decimal
+// number or "unlimited". Fields are separated by spaces or tabs. Returns 0
+// and sets the outputs, or -1, setting none, for an unknown name, a value
+// that is not a number or does not fit, a missing or extra field, or a soft
+// limit above the hard one.
+int init_parse_rlimit(const char *line, int *resource, rlim_t *soft,
+		      rlim_t *hard);
 
 // Returns "/dev/<name>" for the virtio-blk disk whose serial is serial, in a
 // heap buffer, or NULL when none answers after tries looks 100 ms apart.
