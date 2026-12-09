@@ -75,6 +75,7 @@
 #include <linux/vm_sockets.h>
 
 #include "agent.h"
+#include "common.h"
 #include "agentlog.h"
 #include "proto.h"
 #include "urunit.h"
@@ -878,6 +879,15 @@ static void agent_cloexec_from(int lowfd)
 		fcntl(fd, F_SETFD, FD_CLOEXEC);
 }
 
+// agent_limits: The resource limits of the exec sessions, set by
+// agent_set_limits. NULL for none.
+static const struct process_config *agent_limits;
+
+void agent_set_limits(const struct process_config *pconf)
+{
+	agent_limits = pconf;
+}
+
 // The child side of agent_open_session. It writes errno to status and
 // exits with 127 when anything before the exec fails.
 static void agent_child(const struct open_request *req,
@@ -914,6 +924,10 @@ static void agent_child(const struct open_request *req,
 			goto fail;
 	}
 	agent_cloexec_from(3);
+	// The container's limits, on the session alone, before the privileges
+	// are dropped so that a raised hard limit still works. A limit the
+	// kernel refuses is reported on the session's stderr and skipped.
+	apply_rlimits(agent_limits);
 	if (u->resolved) {
 		if (setgroups((size_t)u->ngroups, u->groups) < 0 ||
 		    setgid(u->gid) < 0 || setuid(u->uid) < 0)
