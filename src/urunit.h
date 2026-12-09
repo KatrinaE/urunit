@@ -78,6 +78,15 @@ void forward_signals(pid_t app_pid);
 // only when no transport can ever be set up.
 int agent_main(void);
 
+struct process_config;
+
+// Sets the resource limits (the RLIMIT records of pconf, which may be NULL)
+// that each exec session's child sets before it drops privileges. The agent
+// itself keeps its own limits. pconf must outlive the agent. The supervisor
+// calls it before it forks the agent; the agent run alone (urunit-agent) sets
+// no limits. Defined in agent.c.
+void agent_set_limits(const struct process_config *pconf);
+
 // Forks the exec agent. The child calls agent_main() in a new process group
 // and exits with its result. Returns the child's pid, or -1 on failure.
 // Defined in main.c.
