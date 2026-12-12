@@ -54,7 +54,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <pwd.h>
 
+#include "agent.h"
 #include "agentlog.h"
 #include "common.h"
 #include "urunit.h"
@@ -1085,6 +1087,61 @@ manual_exec_exit:
 	return status;
 }
 
+// env_with_home: Returns env with HOME=home appended when env has no HOME,
+// as runc does for a container's process. env itself is returned when it
+// already has one. The new array is NULL terminated, shares the strings of
+// env and is the caller's to free; NULL is returned when it can not be
+// allocated.
+char **env_with_home(char **env, const char *home) {
+	size_t n = 0;
+	char **v;
+	char *kv;
+
+	for (; env != NULL && env[n] != NULL; n++) {
+		if (strncmp(env[n], "HOME=", 5) == 0)
+			return env;
+	}
+	v = calloc(n + 2, sizeof(*v));
+	kv = malloc(strlen("HOME=") + strlen(home) + 1);
+	if (v == NULL || kv == NULL) {
+		free(v);
+		free(kv);
+		return NULL;
+	}
+	if (n > 0)
+		memcpy(v, env, n * sizeof(*v));
+	strcpy(kv, "HOME=");
+	strcat(kv, home);
+	v[n] = kv;
+	return v;
+}
+
+// app_env_home: Sets *out to the environment the application starts with,
+// env with HOME=home added when it has none (see env_with_home). Without an
+// environment list (env is NULL) the application inherits urunit's own
+// environment and manual_execvpe's PATH search, so *out stays NULL and HOME
+// goes into urunit's environment, again only when it has none. Returns 0 on
+// success and -1 when the environment can not be extended.
+int app_env_home(char **env, const char *home, char ***out) {
+	*out = NULL;
+	if (env == NULL)
+		return setenv("HOME", home, 0) == 0 ? 0 : -1;
+	*out = env_with_home(env, home);
+	return *out == NULL ? -1 : 0;
+}
+
+// home_of_uid: Returns the home directory of uid in /etc/passwd, or "/" when
+// uid has no entry or an empty one, which is what runc falls back to. *buf
+// holds the passwd strings and is the caller's to free.
+const char *home_of_uid(uid_t uid, char **buf) {
+	struct passwd pw;
+
+	if (agent_getpw(NULL, uid, &pw, buf) != 0 || pw.pw_dir == NULL ||
+	    *pw.pw_dir == '\0')
+		return "/";
+	return pw.pw_dir;
+}
+
 // setup_exec_env: Sets up the process execution environment as defined by
 // the process_conf argument.
 //
@@ -1134,6 +1191,9 @@ int child_func(int argc, char *argv[]) {
 	// The command line was already reassembled by spawn_app. When there is
 	// none, the application command comes from the configuration instead.
 	char **exec_argv = argv;
+	char **envs = NULL;
+	char *pw_buf = NULL;
+	const char *home;
 	int ret = 0;
 
 	DEBUG_PRINT("Isolating child\n");
@@ -1190,18 +1250,37 @@ int child_func(int argc, char *argv[]) {
 			fprintf(stderr, "Failed to mount block volumes\n");
 			goto child_func_free;
 		}
+		// HOME comes from the container's /etc/passwd, looked up before
+		// the process drops to its user, unless the environment sets it.
+		home = home_of_uid(app_config->pr_conf ? app_config->pr_conf->uid : getuid(),
+				   &pw_buf);
+		if (app_env_home(app_config->envs, home, &envs) != 0) {
+			fprintf(stderr, "Failed to set HOME for the application\n");
+			ret = 1;
+			goto child_func_free;
+		}
 		ret = setup_exec_env(app_config->pr_conf);
 		if (ret != 0) {
 			fprintf(stderr, "Failed to set up the process execution environment\n");
 			goto child_func_free;
 		}
-		ret = manual_execvpe(app_config->path_env, exec_argv[0], exec_argv, app_config->envs);
+		ret = manual_execvpe(app_config->path_env, exec_argv[0], exec_argv, envs);
 	} else {
 		DEBUG_PRINT("No configuration, simply execvp\n");
 		ret = manual_execvpe(NULL, exec_argv[0], exec_argv, NULL);
 	}
 	// If we returned something went wrong
 child_func_free:
+	if (envs != NULL && app_config != NULL && envs != app_config->envs) {
+		// Only the array and the HOME string are this function's.
+		size_t i = 0;
+
+		while (envs[i] != NULL)
+			i++;
+		free(envs[i - 1]);
+		free(envs);
+	}
+	free(pw_buf);
 	// free_app_config only touches the fields of app_config when it is
 	// not NULL, that is when a configuration was loaded.
 	free_app_config(app_config);

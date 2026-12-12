@@ -489,7 +489,7 @@ static size_t agent_pw_bufsize(int name)
 
 // Looks up a passwd entry by name, or by uid when name is NULL. The strings
 // of pw point into *buf. Returns 0, or -1 when there is no such entry.
-static int agent_getpw(const char *name, uid_t uid, struct passwd *pw,
+int agent_getpw(const char *name, uid_t uid, struct passwd *pw,
 		       char **buf)
 {
 	size_t len = agent_pw_bufsize(_SC_GETPW_R_SIZE_MAX);

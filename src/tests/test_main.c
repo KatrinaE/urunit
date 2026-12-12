@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "harness.h"
 #include "urunit.h"
@@ -65,6 +67,51 @@ int run_mode_tests(void)
 
 		CHECK_EQ_INT(signal_init_main(1, one), 2);
 		CHECK_EQ_INT(signal_init_main(2, bad), 2);
+	}
+
+	// runc gives a process without HOME the one of its user: a temporal
+	// CLI started without it fails to find its config dir and exits.
+	{
+		char *none[] = { "PATH=/bin", "FOO=1", NULL };
+		char *has[] = { "PATH=/bin", "HOME=/custom", NULL };
+		char **v;
+		char *buf = NULL;
+
+		v = env_with_home(none, "/home/temporal");
+		CHECK(v != NULL && v != none);
+		if (v != NULL && v != none) {
+			CHECK_EQ_STR(v[0], "PATH=/bin");
+			CHECK_EQ_STR(v[1], "FOO=1");
+			CHECK_EQ_STR(v[2], "HOME=/home/temporal");
+			CHECK(v[3] == NULL);
+			free(v[2]);
+			free(v);
+		}
+		CHECK(env_with_home(has, "/home/temporal") == has);
+		v = env_with_home(NULL, "/");
+		CHECK(v != NULL);
+		if (v != NULL) {
+			CHECK_EQ_STR(v[0], "HOME=/");
+			CHECK(v[1] == NULL);
+			free(v[0]);
+			free(v);
+		}
+		// No environment list: the application inherits urunit's own
+		// environment and the PATH search, so the list stays NULL and
+		// HOME goes into that environment, without replacing one.
+		unsetenv("HOME");
+		CHECK_EQ_INT(app_env_home(NULL, "/home/temporal", &v), 0);
+		CHECK(v == NULL);
+		CHECK_EQ_STR(getenv("HOME"), "/home/temporal");
+		CHECK_EQ_INT(app_env_home(NULL, "/other", &v), 0);
+		CHECK_EQ_STR(getenv("HOME"), "/home/temporal");
+		unsetenv("HOME");
+		CHECK_EQ_INT(app_env_home(has, "/x", &v), 0);
+		CHECK(v == has);
+		// No passwd entry: runc's fallback.
+		CHECK_EQ_STR(home_of_uid(4000000000u, &buf), "/");
+		CHECK(home_of_uid(0, &buf) != NULL && home_of_uid(0, &buf)[0] == '/');
+		free(buf);
 	}
 
 	return harness_failures - start;

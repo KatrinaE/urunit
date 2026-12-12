@@ -21,6 +21,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <pwd.h>
 #include <sys/types.h>
 
 #include "proto.h"
@@ -206,5 +207,10 @@ int agent_exit_code(int status);
 // Marks the bound socket fd as an agent listener with AGENT_LISTEN_BACKLOG.
 // Returns 0, or -1 with errno set.
 int agent_listen(int fd);
+
+// Looks up a passwd entry by name, or by uid when name is NULL. The strings
+// of pw point into *buf, which the caller frees. Returns 0, or -1 when there
+// is no such entry.
+int agent_getpw(const char *name, uid_t uid, struct passwd *pw, char **buf);
 
 #endif // URUNIT_AGENT_H

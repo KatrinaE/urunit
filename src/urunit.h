@@ -66,6 +66,9 @@ int signal_init_main(int argc, char **argv);
 // Returns the signal number s names, or -1 when it is not a number from 1
 // to 64.
 int parse_signal_number(const char *s);
+char **env_with_home(char **env, const char *home);
+const char *home_of_uid(uid_t uid, char **buf);
+int app_env_home(char **env, const char *home, char ***out);
 
 // Forwards SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1 and SIGUSR2 to app_pid
 // from now on. Defined in main.c.
