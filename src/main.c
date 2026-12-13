@@ -695,12 +695,14 @@ int parse_process_config(struct record_iter *iter, struct process_config **pconf
 				fprintf(stderr, "Failed to retrieve UID information from %s\n", rec);
 				break;
 			}
+			conf->uid_set = 1;
 		} else if (is_field(rec, "GID")) {
 			ret = get_uint_val(rec, &(conf->gid));
 			if (ret != 0) {
 				fprintf(stderr, "Failed to retrieve GID information from %s\n", rec);
 				break;
 			}
+			conf->gid_set = 1;
 		} else if (is_field(rec, "WD")) {
 			ret = get_string_val(rec, &(conf->wdir));
 			if (ret != 0) {
@@ -1337,7 +1339,9 @@ const char *home_of_uid(uid_t uid, char **buf) {
 }
 
 // setup_exec_env: Sets up the process execution environment as defined by
-// the process_conf argument.
+// the process_conf argument. The GID, UID and working directory change only
+// when the configuration sets them: a process section with only RLIMIT records
+// leaves the application with the identity and directory of the supervisor.
 //
 // Arguments:
 // 1. process_conf:	The config to apply with uid/gid and CWD.
@@ -1353,27 +1357,33 @@ int setup_exec_env(struct process_config *process_conf) {
 		return 0;
 	}
 
-	DEBUG_PRINTF("Setting gid to %d\n", process_conf->gid);
-	ret = setgid(process_conf->gid);
-	if (ret < 0) {
-		perror("set GID");
-		return 1;
+	if (process_conf->gid_set) {
+		DEBUG_PRINTF("Setting gid to %d\n", process_conf->gid);
+		ret = setgid(process_conf->gid);
+		if (ret < 0) {
+			perror("set GID");
+			return 1;
+		}
 	}
 
-	DEBUG_PRINTF("Setting uid to %d\n", process_conf->uid);
-	ret = setuid(process_conf->uid);
-	if (ret < 0) {
-		// No need for reverting gid, since we will exit.
-		perror("set UID");
-		return 1;
+	if (process_conf->uid_set) {
+		DEBUG_PRINTF("Setting uid to %d\n", process_conf->uid);
+		ret = setuid(process_conf->uid);
+		if (ret < 0) {
+			// No need for reverting gid, since we will exit.
+			perror("set UID");
+			return 1;
+		}
 	}
 
-	DEBUG_PRINTF("Switching to directory %s\n", process_conf->wdir);
-	ret = chdir(process_conf->wdir);
-	if (ret < 0) {
-		// No need for reverting gid/uid, since we will exit.
-		perror("set CWD");
-		return 1;
+	if (process_conf->wdir) {
+		DEBUG_PRINTF("Switching to directory %s\n", process_conf->wdir);
+		ret = chdir(process_conf->wdir);
+		if (ret < 0) {
+			// No need for reverting gid/uid, since we will exit.
+			perror("set CWD");
+			return 1;
+		}
 	}
 
 	return 0;
@@ -1447,7 +1457,8 @@ int child_func(int argc, char *argv[]) {
 
 		// HOME comes from the container's /etc/passwd, looked up before
 		// the process drops to its user, unless the environment sets it.
-		home = home_of_uid(app_config->pr_conf ? app_config->pr_conf->uid : getuid(),
+		home = home_of_uid(app_config->pr_conf && app_config->pr_conf->uid_set ?
+				   app_config->pr_conf->uid : getuid(),
 				   &pw_buf);
 		if (app_env_home(app_config->envs, home, &envs) != 0) {
 			fprintf(stderr, "Failed to set HOME for the application\n");

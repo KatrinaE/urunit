@@ -105,6 +105,8 @@ struct rlimit_config {
 struct process_config {
 	uint32_t uid;
 	uint32_t gid;
+	uint8_t  uid_set;
+	uint8_t  gid_set;
 	char     *wdir;
 	uint32_t argc;
 	char     **argv;
@@ -140,6 +142,7 @@ int rlimit_resource(const char *name);
 int parse_rlimit(char *rec, struct rlimit_config *rl);
 int parse_process_config(struct record_iter *iter, struct process_config **pconf);
 int apply_rlimits(const struct process_config *pconf);
+int setup_exec_env(struct process_config *process_conf);
 int parse_net_config(struct record_iter *iter, struct net_config **nconf);
 int parse_block_config(struct record_iter *iter, struct block_config ***bconf);
 void free_block_config(struct block_config **bentries);
