@@ -453,6 +453,50 @@ static void test_apply_rlimits(void)
 	setrlimit(RLIMIT_CORE, &before);
 }
 
+// A process section without UID, GID or WD records (e.g. one with only RLIMIT
+// records) leaves the identity and the working directory as they are, instead
+// of switching to uid 0 and calling chdir(NULL).
+static void test_process_without_ids(void)
+{
+	static const char only_limits[] =
+		"UES\0UEE\0UCS\0RLIMIT:RLIMIT_CORE:0:0\0UCE\0UBS\0UBE\0";
+	static const char with_ids[] =
+		"UES\0UEE\0UCS\0UID:7\0GID:8\0UCE\0UBS\0UBE\0";
+	struct app_exec_config *conf;
+	char before[4096], after[4096];
+	char *buf = NULL;
+
+	conf = parse_config(only_limits, sizeof(only_limits) - 1, &buf);
+	CHECK(conf != NULL && conf->pr_conf != NULL);
+	if (conf && conf->pr_conf) {
+		struct process_config *p = conf->pr_conf;
+
+		CHECK_EQ_INT(p->uid_set, 0);
+		CHECK_EQ_INT(p->gid_set, 0);
+		CHECK(p->wdir == NULL);
+		CHECK_EQ_INT(p->rlimit_count, 1);
+		CHECK(getcwd(before, sizeof(before)) != NULL);
+		CHECK_EQ_INT(setup_exec_env(p), 0);
+		CHECK(getcwd(after, sizeof(after)) != NULL);
+		CHECK_EQ_STR(after, before);
+	}
+	free_app_config(conf);
+	free(buf);
+	buf = NULL;
+
+	conf = parse_config(with_ids, sizeof(with_ids) - 1, &buf);
+	CHECK(conf != NULL && conf->pr_conf != NULL);
+	if (conf && conf->pr_conf) {
+		CHECK_EQ_INT(conf->pr_conf->uid_set, 1);
+		CHECK_EQ_INT(conf->pr_conf->uid, 7);
+		CHECK_EQ_INT(conf->pr_conf->gid_set, 1);
+		CHECK_EQ_INT(conf->pr_conf->gid, 8);
+		CHECK(conf->pr_conf->wdir == NULL);
+	}
+	free_app_config(conf);
+	free(buf);
+}
+
 int run_config_tests(void)
 {
 	int start = harness_failures;
@@ -465,6 +509,7 @@ int run_config_tests(void)
 	test_rlimits();
 	test_parse_rlimit_keeps_rejected_records();
 	test_apply_rlimits();
+	test_process_without_ids();
 
 	return harness_failures - start;
 }
