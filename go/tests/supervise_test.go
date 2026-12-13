@@ -179,3 +179,146 @@ func TestSupervisorWithoutAgent(t *testing.T) {
 		t.Errorf("an agent socket exists without a staged binary")
 	}
 }
+
+// limitOf returns the soft and hard values of the row of a /proc/<pid>/limits
+// table that starts with name, e.g. "Max open files".
+func limitOf(t *testing.T, table, name string) (soft, hard string) {
+	t.Helper()
+	for _, l := range strings.Split(table, "\n") {
+		rest, ok := strings.CutPrefix(l, name)
+		if !ok {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) < 2 {
+			t.Fatalf("short row %q", l)
+		}
+		return f[0], f[1]
+	}
+	t.Fatalf("no %q row in:\n%s", name, table)
+	return "", ""
+}
+
+// TestSupervisorLimitsTheContainerOnly checks that the RLIMIT records apply
+// to the application and to every exec session, but not to the supervisor or
+// the agent, as runc applies them to the container process only. A session
+// that runs out of CPU time is killed, and the agent goes on serving sessions.
+func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
+	requireNoReboot(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "urunit.conf")
+	marker := filepath.Join(dir, "marker")
+	release := filepath.Join(dir, "release")
+	sock := agentSocketPath(t)
+
+	conf := urunitconf.Config{
+		Proc: urunitconf.Process{
+			UID:     uint32(os.Getuid()), //nolint:gosec // G115: Linux uids are 32-bit
+			GID:     uint32(os.Getgid()), //nolint:gosec // G115: Linux gids are 32-bit
+			WorkDir: dir,
+			Rlimits: []urunitconf.Rlimit{
+				{Type: "RLIMIT_NOFILE", Soft: 64, Hard: 128},
+				{Type: "RLIMIT_CPU", Soft: 1, Hard: 2},
+			},
+		},
+	}.String()
+	if err := os.WriteFile(cfg, []byte(conf), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	script := `cat /proc/self/limits > "$1.tmp" && mv "$1.tmp" "$1"; ` +
+		`while [ ! -e "$2" ]; do sleep 0.05; done`
+	cmd := exec.Command(agentBin, "/bin/sh", "-c", script, "sh", marker, release)
+	cmd.Env = append(os.Environ(),
+		"URUNIT_MODE=supervise",
+		"URUNIT_CONFIG="+cfg,
+		"URUNIT_STAGED_BIN="+agentBin,
+		"URUNIT_AGENT_TRANSPORT=unix:"+sock)
+	var log strings.Builder
+	cmd.Stderr = &log
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start supervisor: %v", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		if t.Failed() {
+			t.Logf("supervisor log:\n%s", log.String())
+		}
+	})
+
+	// The application runs under the limits.
+	if !waitFor(testDeadline, func() bool {
+		b, err := os.ReadFile(marker)
+		return err == nil && len(b) > 0
+	}) {
+		t.Fatalf("the app did not run")
+	}
+	app, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	if s, h := limitOf(t, string(app), "Max open files"); s != "64" || h != "128" {
+		t.Errorf("the app has open files %s:%s, want 64:128", s, h)
+	}
+	if s, h := limitOf(t, string(app), "Max cpu time"); s != "1" || h != "2" {
+		t.Errorf("the app has cpu time %s:%s, want 1:2", s, h)
+	}
+
+	// An exec session runs under the limits too. Its parent is the agent,
+	// which, like the supervisor, keeps its own.
+	conn := dialAgent(t, sock)
+	stdout, stderr, code := runSession(t, conn, 1, agentproto.OpenRequest{
+		Argv: []string{"/bin/sh", "-c",
+			`cat /proc/self/limits; echo ===; cat /proc/$PPID/limits; echo ===; cat /proc/` +
+				strconv.Itoa(cmd.Process.Pid) + `/limits`},
+	})
+	if code != 0 {
+		t.Fatalf("limits session: exit %d, stderr %q", code, stderr)
+	}
+	tables := strings.Split(stdout, "===\n")
+	if len(tables) != 3 {
+		t.Fatalf("limits session printed %q", stdout)
+	}
+	for i, who := range []string{"the exec session", "the agent", "the supervisor"} {
+		s, h := limitOf(t, tables[i], "Max open files")
+		cs, ch := limitOf(t, tables[i], "Max cpu time")
+		limited := s == "64" || h == "128" || cs == "1" || ch == "2"
+		if want := i == 0; limited != want {
+			t.Errorf("%s has open files %s:%s and cpu time %s:%s, limited %v, want %v",
+				who, s, h, cs, ch, limited, want)
+		}
+	}
+
+	// A session that spins past its CPU time is killed (SIGXCPU at 1 s, SIGKILL
+	// at 2 s).
+	start := time.Now()
+	_, _, code = runSession(t, conn, 2, agentproto.OpenRequest{
+		Argv: []string{"/bin/sh", "-c", "while :; do :; done"},
+	})
+	if code == 0 {
+		t.Errorf("the spinning session exited 0")
+	}
+	if d := time.Since(start); d > testDeadline {
+		t.Errorf("the spinning session took %v", d)
+	}
+
+	// The agent still serves sessions.
+	stdout, _, code = runSession(t, conn, 3, agentproto.OpenRequest{
+		Argv: []string{"/bin/sh", "-c", "echo agent-up"},
+	})
+	if stdout != "agent-up\n" || code != 0 {
+		t.Fatalf("exec after the CPU limit: stdout %q, exit %d", stdout, code)
+	}
+	_ = conn.Close()
+
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatalf("release the app: %v", err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(testDeadline):
+		t.Fatalf("the supervisor did not leave after the app exited")
+	}
+}
