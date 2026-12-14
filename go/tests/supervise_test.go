@@ -22,12 +22,14 @@ package tests
 // one, so they can never power off a host.
 
 import (
+	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -177,6 +179,59 @@ func TestSupervisorWithoutAgent(t *testing.T) {
 	}
 	if _, err := os.Stat(sock); err == nil {
 		t.Errorf("an agent socket exists without a staged binary")
+	}
+}
+
+// TestSupervisorAgentProcMounts checks that loading the agent's limits
+// doesn't add a /proc mount to the application's mount namespace.
+func TestSupervisorAgentProcMounts(t *testing.T) {
+	requireNoReboot(t)
+	dir := t.TempDir()
+	bin, err := filepath.Abs(agentBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := "UCS\x00RLIMIT:RLIMIT_NOFILE:64:128\x00UCE\x00"
+	if err := os.WriteFile(filepath.Join(dir, "urunit.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	procMounts := func(staged string) int {
+		t.Helper()
+		cmd := exec.Command(bin, "/bin/cat", "/proc/self/mountinfo")
+		// Start each run with the same mounts and keep changes private.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Unshareflags: syscall.CLONE_NEWNS}
+		// Relative paths stay accessible even if urunit mounts a tmpfs on /tmp.
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"URUNIT_MODE=supervise",
+			"URUNIT_CONFIG=urunit.conf",
+			"URUNIT_STAGED_BIN="+staged,
+			"URUNIT_AGENT_TRANSPORT=unix:agent.sock")
+		out, err := cmd.Output()
+		if errors.Is(err, syscall.EPERM) {
+			t.Skip("cannot create a private mount namespace")
+		}
+		// The supervisor's final reboot fails without CAP_SYS_BOOT.
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "reboot") {
+			t.Fatalf("supervisor with staged binary %q: %v", staged, err)
+		}
+		count := 0
+		for _, line := range strings.Split(string(out), "\n") {
+			if fields := strings.Fields(line); len(fields) >= 5 && fields[4] == "/proc" {
+				count++
+			}
+		}
+		if count == 0 {
+			t.Fatalf("no /proc mount in app output, supervisor log:\n%s", exit.Stderr)
+		}
+		return count
+	}
+
+	without := procMounts("missing")
+	if with := procMounts(bin); with != without {
+		t.Errorf("app saw %d /proc mounts with the agent, %d without", with, without)
 	}
 }
 

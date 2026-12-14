@@ -1092,6 +1092,11 @@ get_env_vars_error_free:
 	return NULL;
 }
 
+enum config_load_mode {
+	CONFIG_READ_ONLY,
+	CONFIG_PREPARE_FS,
+};
+
 // load_app_config: Reads the urunit configuration, if any. The configuration
 // file is given with the URUNIT_CONFIG environment variable, or with the boot
 // variable of the same name on platforms that have them (FreeBSD).
@@ -1101,11 +1106,13 @@ get_env_vars_error_free:
 //			there is no configuration file.
 // 2. config_buf:	Will hold the backing buffer of the configuration, which
 //			the caller is responsible to free.
+// 3. mode:		Only the application child prepares the filesystems.
 //
 // Return value:
 // 0 if there is no configuration or it was loaded successfully.
 // Otherwise 1 is returned.
-int load_app_config(struct app_exec_config **config, char **config_buf) {
+static int load_app_config(struct app_exec_config **config, char **config_buf,
+			   enum config_load_mode mode) {
 	char *config_file = NULL;
 	uint8_t free_boot_var = 0;
 	int ret = 0;
@@ -1120,9 +1127,8 @@ int load_app_config(struct app_exec_config **config, char **config_buf) {
 		return 0;
 	}
 
-	// We need to mount sysfs to read the data from retained initrd
-	ret = mount_special_fs();
-	if (ret != 0) {
+	// The application may need sysfs to read a retained initrd.
+	if (mode == CONFIG_PREPARE_FS && mount_special_fs() != 0) {
 		fprintf(stderr, "Failed to mount special filesystems\n");
 		ret = 1;
 		goto out;
@@ -1409,7 +1415,7 @@ int child_func(int argc, char *argv[]) {
 
 	// Load the configuration (if any) and apply everything that depends on
 	// it here in the child.
-	ret = load_app_config(&app_config, &app_config_buf);
+	ret = load_app_config(&app_config, &app_config_buf, CONFIG_PREPARE_FS);
 	if (ret != 0) {
 		fprintf(stderr, "Failed to load the configuration\n");
 		return 1;
@@ -1914,7 +1920,9 @@ static char *agent_config_buf = NULL;
 // Linux only, like the agent.
 static void load_agent_limits(void) {
 #ifdef __linux__
-	if (load_app_config(&agent_config, &agent_config_buf) != 0) {
+	// Early init has staged the configuration for agent boots. Mounting
+	// here as well as in the app child would stack another procfs on /proc.
+	if (load_app_config(&agent_config, &agent_config_buf, CONFIG_READ_ONLY) != 0) {
 		fprintf(stderr, "urunit: exec sessions get no resource limits, the configuration did not load\n");
 		return;
 	}

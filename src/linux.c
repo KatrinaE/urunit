@@ -201,9 +201,9 @@ static int tmp_is_mounted(void) {
 // /sys respectively.
 //
 // In a generic container boot the early init has already mounted both in the
-// new root before it hands over to the supervisor. Mounting the same procfs or
-// sysfs again on top of itself fails with EBUSY, which therefore means that the
-// filesystem is already there. So does EPERM, when the filesystem is usable.
+// new root before it hands over to the supervisor. Accept EBUSY, or EPERM
+// when the filesystem is usable. A repeated mount can also succeed and
+// stack another procfs on /proc, so only the app child calls this function.
 //
 // It also mounts a tmpfs on /tmp, but only on a boot without the early init,
 // where nothing else gives applications a writable /tmp. When the early init
