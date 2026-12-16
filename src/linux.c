@@ -23,11 +23,13 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <linux/genetlink.h>
+#include <linux/magic.h>
 #include <linux/netlink.h>
 #include <linux/reboot.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -204,6 +206,9 @@ static int tmp_is_mounted(void) {
 // new root before it hands over to the supervisor. Accept EBUSY, or EPERM
 // when the filesystem is usable. A repeated mount can also succeed and
 // stack another procfs on /proc, so only the app child calls this function.
+
+// Check for procfs first because mounting it again can stack another mount
+// on /proc.
 //
 // It also mounts a tmpfs on /tmp, but only on a boot without the early init,
 // where nothing else gives applications a writable /tmp. When the early init
@@ -216,16 +221,19 @@ static int tmp_is_mounted(void) {
 // Return value:
 // It returns 0 in success. Otherwise it returns 1.
 int mount_special_fs(void) {
+	struct statfs fs;
 	int ret = 0;
 
 	ret = ensure_dir("/proc");
 	if (ret < 0) {
 		return 1;
 	}
-	ret = mount("proc", "/proc", "proc", MS_NOSUID|MS_NOEXEC|MS_NODEV, NULL);
-	if (ret < 0 && errno != EBUSY && !already_mounted("/proc/self")) {
-		perror("mount /proc");
-		return 1;
+	if (statfs("/proc", &fs) != 0 || fs.f_type != PROC_SUPER_MAGIC) {
+		ret = mount("proc", "/proc", "proc", MS_NOSUID|MS_NOEXEC|MS_NODEV, NULL);
+		if (ret < 0 && errno != EBUSY && !already_mounted("/proc/self")) {
+			perror("mount /proc");
+			return 1;
+		}
 	}
 
 	ret = ensure_dir("/sys");
