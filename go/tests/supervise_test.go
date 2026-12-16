@@ -377,3 +377,61 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 		t.Fatalf("the supervisor did not leave after the app exited")
 	}
 }
+
+// TestSupervisorKeepsProcMount checks that loading a configuration leaves
+// the app with the same number of /proc mounts it inherited.
+func TestSupervisorKeepsProcMount(t *testing.T) {
+	requireNoReboot(t)
+	dir := t.TempDir()
+	bin, err := filepath.Abs(agentBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := urunitconf.Config{
+		Proc: urunitconf.Process{
+			UID:     uint32(os.Getuid()), //nolint:gosec // G115: Linux uids are 32-bit
+			GID:     uint32(os.Getgid()), //nolint:gosec // G115: Linux gids are 32-bit
+			WorkDir: "/",
+		},
+	}.String()
+	if err := os.WriteFile(filepath.Join(dir, "urunit.conf"), []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const mountinfo = "/proc/self/mountinfo"
+	before, err := os.ReadFile(mountinfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "/bin/cat", mountinfo)
+	// Keep the supervisor's mounts private to this run.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Unshareflags: syscall.CLONE_NEWNS}
+	// The relative config path stays accessible even if urunit mounts /tmp.
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"URUNIT_MODE=supervise",
+		"URUNIT_CONFIG=urunit.conf",
+		"URUNIT_STAGED_BIN=missing")
+	out, err := cmd.Output()
+	if errors.Is(err, syscall.EPERM) {
+		t.Skip("cannot create a private mount namespace")
+	}
+	// The supervisor's final reboot fails without CAP_SYS_BOOT.
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || !strings.Contains(string(exit.Stderr), "reboot") {
+		t.Fatalf("supervisor: %v", err)
+	}
+
+	procMounts := func(table []byte) int {
+		count := 0
+		for _, line := range strings.Split(string(table), "\n") {
+			if fields := strings.Fields(line); len(fields) >= 5 && fields[4] == "/proc" {
+				count++
+			}
+		}
+		return count
+	}
+	if got, want := procMounts(out), procMounts(before); got == 0 || got != want {
+		t.Errorf("app saw %d /proc mounts, want %d\nsupervisor log:\n%s", got, want, exit.Stderr)
+	}
+}
